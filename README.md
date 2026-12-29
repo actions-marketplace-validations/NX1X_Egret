@@ -125,7 +125,7 @@ several steps.
 |---|---|---|
 | `command` | `""` | command to run under Egret (empty = install only) |
 | `policy` | `""` | path to `policy.yaml` (audit-mode defaults if unset) |
-| `mode` | `audit` | `audit` or `block` |
+| `mode` | _(empty)_ | Override the policy's mode: `audit` or `block`. Empty uses the policy's own mode (`audit` when there is no policy). |
 | `sarif` / `upload-sarif` | `true` | produce SARIF / upload it to Code Scanning |
 | `fail-on-violations` | `false` | fail the job if any policy violation is recorded |
 | `version` | `latest` | Egret release to install |
@@ -133,7 +133,7 @@ several steps.
 | `ingest-url` | `""` | optional self-hosted [Egret Nest](docs/ingest-contract.md) URL to POST the run to (empty = stay local, no phone-home) |
 | `ingest-token` | `""` | bearer token for `ingest-url` (pass a secret; sent as a header, never on a command line) |
 | `output-dir` | `""` | dir for `report.json`/`.md`/`.sarif` (default `$RUNNER_TEMP/egret/report`) |
-| `github-token` | `""` | token for the App-publish features below (App installation token, or `GITHUB_TOKEN`) |
+| `github-token` | `""` | token for the App-publish features below (App installation token, or `GITHUB_TOKEN`). Also authenticates the `version: latest` release lookup, which the unauthenticated GitHub API rate-limits per runner IP. Pass the least-privileged token that works: your command runs as root, so treat any token given to Egret as reachable by the code it runs ([details](docs/github-app.md)) |
 | `check-run` | `false` | publish a branded pass/fail check run (needs `github-token`, `checks: write`) |
 | `pr-comment` | `false` | post/update a sticky PR comment with the report (needs `github-token`, `pull-requests: write`) |
 | `dashboard-issue` | `false` | create/update the Egret Security Dashboard issue (needs `github-token`, `issues: write`) |
@@ -191,7 +191,11 @@ The agent decodes eBPF ring-buffer events (`internal/collector`), evaluates them
 against the policy (`internal/policy`), enforces egress via a DNS proxy +
 nftables (`internal/enforcer`), and writes reports (`internal/report`). Domain-based
 egress: an allowlisted name is resolved through Egret's DNS proxy, the resolved IPs
-are added to an nftables allow-set, and everything else is default-denied.
+are added to an nftables allow-set, and everything else is default-denied. The
+build sees a private `/etc/resolv.conf` that names the proxy (a per-run
+`127.53.x.y` address), set up in its own mount namespace, so it cannot resolve
+around the proxy through systemd-resolved. In block mode, DNS to any other
+loopback address is dropped.
 
 ### Repo layout
 
@@ -255,6 +259,19 @@ on GitHub-hosted / container runners it is still being validated - use `audit` m
 there for now.** Every change to the enforcer goes through a dedicated
 network-security review.
 
+Egret records only the build: the command it wraps and the processes it
+starts, which stay in the build's cgroup. Work that another process does for
+the build runs outside that cgroup and is not in the report. This includes:
+- containers started through a container daemon (`docker build`,
+  `docker run`); the report says so when the build ran a container client;
+- in block mode, a login to the same machine (for example `ssh` to
+  `127.0.0.1`). Block mode hides the user's systemd session bus, so
+  `systemd-run --user` is not available to the build.
+
+In audit mode the build runs as root, so it can leave its cgroup. Audit mode
+reports what a well-behaved build does; it is not a boundary against a hostile
+one.
+
 ## Contributing
 
 Contributions go through a consistent review process, including a read-only
@@ -271,5 +288,5 @@ Go review and a network-security review for enforcer changes. See
 
 ## License
 
-Egret is licensed under the [Apache License 2.0](LICENSE) - © 2026 NX1X
+Egret is licensed under the [Apache License 2.0](LICENSE) - © 2026-present NX1X
 ([nx1xlab.dev](https://nx1xlab.dev)). See [NOTICE](NOTICE) for attribution.

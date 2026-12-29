@@ -90,8 +90,8 @@ func executeRun(cmd *cobra.Command, pol *policy.Policy, command []string, disabl
 		}
 	}
 
-	// eBPF collector.
-	coll, err := collector.New(ctx)
+	// eBPF collector, scoped to the build cgroup (0 = no scope, whole host).
+	coll, err := collector.New(ctx, enf.ScopeID())
 	if err != nil {
 		return err
 	}
@@ -102,9 +102,23 @@ func executeRun(cmd *cobra.Command, pol *policy.Policy, command []string, disabl
 	mon := monitor.New(coll, pol, enf)
 	mon.Start()
 
+	// The resolv.conf the build sees, naming the run's DNS proxy. Block mode
+	// fails closed without it (the build would resolve around the proxy); audit
+	// mode only loses domain labels, so it warns and runs unpinned.
+	resolvConf, cleanupResolv, rerr := writeRunResolvConf(enf.ListenAddr())
+	if rerr != nil {
+		if pol.IsBlocking() {
+			return fmt.Errorf("preparing the build's resolv.conf: %w", rerr)
+		}
+		fmt.Fprintln(os.Stderr, "egret: warning: could not prepare the build's resolv.conf; connections may be reported without a domain:", rerr)
+	} else {
+		defer cleanupResolv()
+	}
+
 	// Run the monitored command, wired to the parent's stdio. In block mode it is
 	// placed into the enforcer's cgroup so the egress filter scopes to the build.
-	exitCode := runCommand(ctx, command, enf.ListenAddr(), enf.BuildCgroupFD())
+	unscope := func() error { return coll.SetScope(0) }
+	exitCode, inScope := runCommand(ctx, command, enf.ListenAddr(), resolvConf, enf.BuildCgroupFD(), pol.IsBlocking(), unscope)
 
 	// Reap anything the build left running (block mode: the whole build cgroup)
 	// BEFORE the report is written, so a detached/daemonized process can't keep
@@ -118,14 +132,26 @@ func executeRun(cmd *cobra.Command, pol *policy.Policy, command []string, disabl
 	time.Sleep(250 * time.Millisecond)
 	_ = coll.Close()
 
-	session := mon.Wait()
+	mon.Wait()
+	dropped, dropErr := coll.Dropped()
+	session := mon.Finish(monitor.Coverage{
+		Scoped:        enf.ScopeID() != 0 && inScope,
+		KernelDropped: dropped,
+		DropCountErr:  dropErr,
+		Gaps:          coll.Gaps(),
+	})
 	session.StartedAt = startedAt
 	session.FinishedAt = time.Now()
 	session.Command = command
 	session.ExitCode = exitCode
 
-	if err := report.Write(session, pol); err != nil {
-		fmt.Fprintln(os.Stderr, "egret: report error:", err)
+	// A report write failure is FATAL (checked below, after ingest). The build
+	// Egret monitors can cause one on purpose, for example by creating a
+	// directory named report.json. If the run then exited with the build's own
+	// code, consumers would read "no report" as "zero violations".
+	reportErr := report.Write(session, pol)
+	if reportErr != nil {
+		fmt.Fprintln(os.Stderr, "egret: report error:", reportErr)
 	}
 
 	// Optional self-hosted dashboard: when EGRET_INGEST_URL is set, ship the run.
@@ -143,6 +169,9 @@ func executeRun(cmd *cobra.Command, pol *policy.Policy, command []string, disabl
 	fmt.Fprintf(out, "egret: %d connection(s), %d violation(s); report in %s\n",
 		len(session.Connections), len(session.Violations), pol.Report.OutputDir)
 
+	if reportErr != nil {
+		return fmt.Errorf("writing the report failed, so this run's result cannot be trusted: %w", reportErr)
+	}
 	// Propagate the command's exit code.
 	if exitCode != 0 {
 		return &exitError{code: exitCode}
@@ -150,14 +179,24 @@ func executeRun(cmd *cobra.Command, pol *policy.Policy, command []string, disabl
 	return nil
 }
 
-// runCommand executes the wrapped command and returns its exit code. The DNS
-// proxy address is exported so a child resolver could be pointed at it; full
-// resolv.conf rewiring is handled by the Action entrypoint / docs. When
-// cgroupFD >= 0 (block mode) the child is created directly inside the enforcer's
-// cgroup (CLONE_INTO_CGROUP) so the nftables egress filter scopes to the build.
-func runCommand(ctx context.Context, command []string, dnsAddr string, cgroupFD int) int {
+// runCommand executes the wrapped command and returns its exit code. When
+// resolvConf is set, the command starts in a new mount namespace through a
+// trampoline that bind-mounts resolvConf over /etc/resolv.conf, so the build
+// resolves through Egret's DNS proxy (see resolver_linux.go). EGRET_DNS also
+// carries the proxy address. When cgroupFD >= 0 (block mode) the child is
+// created directly inside the enforcer's cgroup (CLONE_INTO_CGROUP) so the
+// nftables egress filter scopes to the build. In audit mode a cgroupFD >= 0
+// places the command in the build cgroup too, which scopes the eBPF probes.
+//
+// It also returns whether the build ran inside the build cgroup, which decides
+// whether the probes' scope matched it.
+// unscope is called before a fallback start outside the build cgroup, so the
+// probes widen to the whole host instead of recording nothing from the build.
+// If it fails, the run still reports itself as scoped: the probes then see
+// nothing from the build, and the "scope recorded nothing" check flags it.
+func runCommand(ctx context.Context, command []string, dnsAddr, resolvConf string, cgroupFD int, blocking bool, unscope func() error) (int, bool) {
 	var c *exec.Cmd
-	if cgroupFD >= 0 {
+	if blocking {
 		// Block mode: the cgroup filter is only a real boundary if the build runs LESS
 		// privileged than Egret - a root build could write itself out of the cgroup
 		// or `nft flush`. executeRun already refused block mode when no non-root
@@ -166,7 +205,7 @@ func runCommand(ctx context.Context, command []string, dnsAddr string, cgroupFD 
 		cred, _ := buildCredential()
 		if cred == nil {
 			fmt.Fprintln(os.Stderr, "egret: refusing to run a root build in block mode")
-			return 126
+			return 126, false
 		}
 		// Re-exec through the guarded trampoline (egret __exec-guarded) rather than
 		// only setting SysProcAttr.Credential: the trampoline additionally sets
@@ -175,6 +214,8 @@ func runCommand(ctx context.Context, command []string, dnsAddr string, cgroupFD 
 		// (sudo, mount, …) can't re-escalate out of the confinement. The trampoline
 		// starts as root INSIDE the cgroup (UseCgroupFD, no Credential) and drops
 		// privilege itself; execve keeps the build in the same cgroup. (netsec F-A.)
+		// It also pins the resolver first, in its own mount namespace, and refuses
+		// to run the build if that fails.
 		//
 		// Re-exec via /proc/self/exe, NOT os.Executable()'s path: /proc/self/exe
 		// re-opens the ORIGINAL running inode, so a replacement of the egret binary
@@ -184,11 +225,16 @@ func runCommand(ctx context.Context, command []string, dnsAddr string, cgroupFD 
 			execGuardedCmdName,
 			"--uid", strconv.FormatUint(uint64(cred.Uid), 10),
 			"--gid", strconv.FormatUint(uint64(cred.Gid), 10),
+			"--" + resolvConfFlag, resolvConf,
 			"--",
 		}
 		guardedArgs = append(guardedArgs, command...)
 		c = exec.CommandContext(ctx, "/proc/self/exe", guardedArgs...)
-		c.SysProcAttr = &syscall.SysProcAttr{UseCgroupFD: true, CgroupFD: cgroupFD}
+		c.SysProcAttr = &syscall.SysProcAttr{
+			UseCgroupFD:  true,
+			CgroupFD:     cgroupFD,
+			Unshareflags: syscall.CLONE_NEWNS,
+		}
 	} else {
 		// Audit mode has no build cgroup to reap descendants from, so put the command
 		// in its own process group: after it exits we SIGKILL the whole group, so a
@@ -196,35 +242,98 @@ func runCommand(ctx context.Context, command []string, dnsAddr string, cgroupFD 
 		// race the report file. (A child that deliberately setsid()s out of the group
 		// still escapes - the cgroup reap in block mode is the stronger boundary - but
 		// the atomic report write closes the torn-read window regardless.)
-		c = exec.CommandContext(ctx, command[0], command[1:]...)
-		c.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		c = auditCommand(ctx, command, resolvConf, cgroupFD)
 	}
 	c.Stdin = os.Stdin
 	c.Stdout = os.Stdout
 	c.Stderr = os.Stderr
-	c.Env = append(os.Environ(), "EGRET_DNS="+dnsAddr)
+	// sanitizedEnviron, not os.Environ: the build must not inherit Egret's own
+	// caller credentials (see env_linux.go). Egret reads them from its own
+	// environment, which is unaffected.
+	c.Env = append(sanitizedEnviron(), "EGRET_DNS="+dnsAddr)
 
+	inScope := cgroupFD >= 0
 	if err := c.Start(); err != nil {
-		fmt.Fprintln(os.Stderr, "egret: failed to start command:", err)
-		return 127
+		if blocking {
+			fmt.Fprintln(os.Stderr, "egret: failed to start command:", err)
+			return 127, inScope
+		}
+		// Audit mode only observes, so it runs the build with less isolation
+		// rather than not at all: first without the mount namespace (refused
+		// in a container without CAP_SYS_ADMIN), then outside the build cgroup
+		// too. The report then says it is not scoped.
+		started := false
+		for _, try := range []struct {
+			resolv string
+			fd     int
+			warn   string
+		}{
+			{"", cgroupFD, "could not start the build in its own mount namespace; its DNS is not pinned to Egret's proxy"},
+			{"", -1, "could not start the build in the build cgroup; the report includes every process on the host"},
+		} {
+			if try.fd >= 0 && cgroupFD < 0 {
+				continue
+			}
+			fmt.Fprintln(os.Stderr, "egret: warning:", try.warn+":", err)
+			widened := true
+			if try.fd < 0 && inScope {
+				if uerr := unscope(); uerr != nil {
+					fmt.Fprintln(os.Stderr, "egret: warning: could not widen the probes to the whole host:", uerr)
+					widened = false
+				}
+			}
+			c = auditCommand(ctx, command, try.resolv, try.fd)
+			c.Stdin, c.Stdout, c.Stderr = os.Stdin, os.Stdout, os.Stderr
+			c.Env = append(sanitizedEnviron(), "EGRET_DNS="+dnsAddr)
+			if err = c.Start(); err == nil {
+				started, inScope = true, try.fd >= 0 || !widened
+				break
+			}
+		}
+		if !started {
+			fmt.Fprintln(os.Stderr, "egret: failed to start command:", err)
+			return 127, inScope
+		}
 	}
 	err := c.Wait()
 	// Audit mode: reap the command's process group so a backgrounded child can't
 	// linger and overwrite the report. Negative pid = signal the whole group led by
 	// the command (Setpgid made it the leader). Best-effort; ESRCH just means the
 	// group already exited. Block mode reaps via the cgroup (enf.KillBuild).
-	if cgroupFD < 0 && c.Process != nil {
+	if !blocking && c.Process != nil {
 		_ = syscall.Kill(-c.Process.Pid, syscall.SIGKILL)
 	}
 	if err == nil {
-		return 0
+		return 0, inScope
 	}
 	var ee *exec.ExitError
 	if asExitError(err, &ee) {
-		return ee.ExitCode()
+		return ee.ExitCode(), inScope
 	}
 	fmt.Fprintln(os.Stderr, "egret: command error:", err)
-	return 1
+	return 1, inScope
+}
+
+// auditCommand builds the audit-mode command in its own process group, inside
+// the build cgroup when cgroupFD >= 0. With a resolvConf it goes through the
+// __exec-pinned trampoline (via /proc/self/exe, for the same reason as the
+// block-mode trampoline) in a new mount namespace.
+func auditCommand(ctx context.Context, command []string, resolvConf string, cgroupFD int) *exec.Cmd {
+	attr := &syscall.SysProcAttr{Setpgid: true}
+	if cgroupFD >= 0 {
+		attr.UseCgroupFD = true
+		attr.CgroupFD = cgroupFD
+	}
+	if resolvConf == "" {
+		c := exec.CommandContext(ctx, command[0], command[1:]...)
+		c.SysProcAttr = attr
+		return c
+	}
+	args := append([]string{execPinnedName, "--" + resolvConfFlag, resolvConf, "--"}, command...)
+	c := exec.CommandContext(ctx, "/proc/self/exe", args...)
+	attr.Unshareflags = syscall.CLONE_NEWNS
+	c.SysProcAttr = attr
+	return c
 }
 
 // buildCredential returns the non-root credential to run the monitored command

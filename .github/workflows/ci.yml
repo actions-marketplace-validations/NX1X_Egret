@@ -1,5 +1,11 @@
 name: CI
 
+# NO `paths-ignore` here, deliberately: `unit` and `ebpf` are REQUIRED status
+# checks in the `main branch protection` ruleset. A path filter makes a skipped
+# workflow never report those contexts, so a docs-only PR would sit "Expected"
+# forever and be unmergeable. If you want to skip docs-only runs, the required
+# checks must be satisfied some other way (a same-named companion job), not by
+# adding a filter here.
 on:
   push:
     branches: [main]
@@ -20,18 +26,25 @@ jobs:
   # //go:build linux file, so this needs no eBPF codegen or kernel.
   unit:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    # ~1m observed. Sized for a cold module/build cache plus slack, not 15x the
+    # real runtime: an over-long timeout just means a hung job wastes more
+    # wall-clock before anyone learns it is stuck.
+    timeout-minutes: 8
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        timeout-minutes: 5
         with:
-          go-version: "1.26.5"
-      - run: go mod download
+          go-version: "1.26.10"
+      # No explicit `go mod download`: setup-go restores the module cache and the
+      # build/test steps below fetch whatever is still missing. (The `ebpf` job
+      # does keep it - see the note there.)
       - name: Format check
         run: test -z "$(gofmt -l .)" || (gofmt -l . && exit 1)
       - name: Cross-platform compile (excludes eBPF-tagged files)
+        timeout-minutes: 5
         run: |
           GOOS=darwin  GOARCH=arm64 go build ./...
           GOOS=windows GOARCH=amd64 go build ./...
@@ -41,12 +54,24 @@ jobs:
       # the egress/exec/file behaviour of the toolchain + dependency code during the
       # tests, and never blocks CI). These are the pure packages (no eBPF collector),
       # so Egret's own eBPF load is the only one in play - no nesting.
+      # This IS the pure packages' only test run - the `ebpf` job now tests only
+      # the complement (see `make test-linux-only`), so the two jobs no longer
+      # execute the same tests twice per commit.
       - name: Test with coverage (guarded by Egret, audit)
+        timeout-minutes: 6
         uses: ./
         with:
           version: latest
           mode: audit
           upload-sarif: "false"
+          # Authenticates the `version: latest` release lookup so a runner-IP API
+          # rate limit can't turn into a spurious install failure. Safe HERE, and
+          # not in selftest.yml's monitor job, because this workflow's only grant is
+          # `contents: read` (top of file) - on a public repo that conveys nothing an
+          # anonymous request doesn't already have. The wrapped `go test` runs as
+          # root and can read the parent's environ via /proc, so only ever pass a
+          # token whose scope you would accept leaking to your dependency tree.
+          github-token: ${{ github.token }}
           command: |
             go test -coverprofile=coverage.out \
               ./internal/policy/... ./internal/report/... ./internal/audit/... \
@@ -60,25 +85,156 @@ jobs:
   # kernel ships no matching bpftool to dump the CO-RE vmlinux.h).
   ebpf:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    # ~0.6m observed; sized for a cold cache, not 25x the real runtime.
+    timeout-minutes: 8
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        timeout-minutes: 5
         with:
-          go-version: "1.26.5"
+          go-version: "1.26.10"
+      # Kept here (unlike in `unit`): `go mod verify` below only checks modules
+      # that are actually IN the download cache, so it would pass vacuously if
+      # nothing had been fetched yet.
       - run: go mod download
+        timeout-minutes: 5
       - name: Build (from committed eBPF bindings)
         run: make build
-      - name: Test (full tree, incl. cli/collector - needs generated bindings)
-        run: go test ./...
+      # Only the packages that need the generated bindings. The pure packages are
+      # tested (with coverage, under Egret) in the `unit` job; running `go test
+      # ./...` here re-ran all of them a second time on the same commit. The list
+      # is computed as ./... minus PURE_PKGS, so a new package is picked up here
+      # automatically rather than being dropped from CI.
+      - name: Test (eBPF-dependent packages - complement of the unit job)
+        run: make test-linux-only
       - name: Smoke test
         run: ./bin/egret version
+      # Load the eBPF probes from THIS commit's build into the runner's real kernel
+      # and monitor one command. Every other check in this workflow only proves the
+      # code compiles and its unprivileged tests pass, and the action self-test
+      # downloads the PUBLISHED release. So a change that breaks probe loading (for
+      # example a cilium/ebpf bump) would otherwise first fail for users, after the
+      # release. Hosted runners grant passwordless sudo, which eBPF and nftables need.
+      # The assertion names the curl process and port. The probe has no cgroup
+      # filter, so a bare connection count could pass on the runner agent's own
+      # traffic without the probe ever seeing this command.
+      - name: Smoke test - load eBPF probes and monitor a command (audit)
+        timeout-minutes: 3
+        shell: bash
+        run: |
+          out="${RUNNER_TEMP}/egret-smoke"
+          sudo ./bin/egret run --mode audit --output-dir "${out}" -- \
+            curl -fsS --connect-timeout 10 --max-time 30 https://example.com -o /dev/null
+          sudo test -s "${out}/report.json" || { echo "::error::egret wrote no report.json"; exit 1; }
+          echo "processes:"; sudo jq -c '.processes[]? | {pid, ppid, comm, filename}' "${out}/report.json"
+          echo "violations:"; sudo jq -c '.violations' "${out}/report.json"
+          if ! sudo jq -e '[.connections[]? | select(.comm == "curl" and .dport == 443)] | length >= 1' \
+              "${out}/report.json" >/dev/null; then
+            echo "::error::the eBPF network probe did not record the curl connection to port 443"
+            sudo jq -c '.connections' "${out}/report.json" || true
+            exit 1
+          fi
+          echo "eBPF probes loaded and recorded the curl connection."
+      # Every exec and every write must be recorded, whatever CPU it runs on.
+      # The probes used to be attached through perf events on CPU 0, and on
+      # newer kernels most execs and writes were silently lost.
+      - name: Smoke test - probes record every exec and write
+        timeout-minutes: 4
+        shell: bash
+        run: |
+          out="${RUNNER_TEMP}/egret-count"
+          fail=0
+          for pause in 0 0 1; do
+            sudo rm -rf "${out}"
+            sudo ./bin/egret run --mode audit --output-dir "${out}" -- \
+              bash -c "sleep ${pause}; for i in \$(seq 1 30); do /bin/true; done; for i in \$(seq 1 30); do echo x > /tmp/egret-count-\$i; done"
+            execs="$(sudo jq '[.processes[]? | select(.filename == "/bin/true")] | length' "${out}/report.json")"
+            writes="$(sudo jq '[.file_writes[]? | select(.path | startswith("/tmp/egret-count-"))] | length' "${out}/report.json")"
+            echo "pause ${pause}s: ${execs}/30 execs, ${writes}/30 writes; kernel $(uname -r)"
+            if [ "${execs}" -ne 30 ] || [ "${writes}" -ne 30 ]; then
+              echo "::error::the probes missed events (want 30/30 each)"; fail=1
+            fi
+          done
+          # open(2), creat(2) and openat2(2) called directly (shell redirection
+          # uses openat), so a partly inlined do_sys_openat2 cannot hide them.
+          sudo rm -rf "${out}"
+          sudo ./bin/egret run --mode audit --output-dir "${out}" -- python3 -c '
+          import ctypes, os, struct
+          libc = ctypes.CDLL(None, use_errno=True)
+          libc.syscall(2, b"/tmp/egret-sys-open", os.O_WRONLY | os.O_CREAT, 0o644)
+          libc.syscall(85, b"/tmp/egret-sys-creat", 0o644)
+          how = ctypes.create_string_buffer(struct.pack("QQQ", os.O_WRONLY | os.O_CREAT, 0o644, 0))
+          libc.syscall(437, -100, b"/tmp/egret-sys-openat2", how, 24)
+          '
+          for f in open creat openat2; do
+            if sudo jq -e --arg p "/tmp/egret-sys-${f}" '[.file_writes[]? | select(.path == $p)] | length == 1' "${out}/report.json" >/dev/null; then
+              echo "${f}(2): recorded"
+            else
+              echo "::error::${f}(2) write was not recorded"; fail=1
+            fi
+          done
+          exit "${fail}"
+      # Issue #10: the report must contain only the build. A loop OUTSIDE Egret
+      # (like the runner's own Azure guest agent) connects to 1.1.1.1 while
+      # Egret monitors a build that connects to example.com. The build also
+      # runs `docker version`, which must produce the container note.
+      - name: Smoke test - probes record only the build (issue 10)
+        timeout-minutes: 3
+        shell: bash
+        run: |
+          out="${RUNNER_TEMP}/egret-scope"
+          ( for _ in $(seq 1 40); do curl -s -o /dev/null --max-time 2 https://1.1.1.1 || true; sleep 0.25; done ) &
+          noise=$!
+          sudo ./bin/egret run --mode audit --output-dir "${out}" -- \
+            bash -c 'sleep 2; curl -fsS --max-time 20 -o /dev/null https://example.com; docker version >/dev/null 2>&1 || true; sleep 2'
+          wait "${noise}" || true
+          r="${out}/report.json"
+          sudo jq -c '[.connections[] | {comm, daddr, dport}]' "${r}"
+          echo "processes:"; sudo jq -c '.processes[]? | {pid, ppid, comm, filename}' "${r}"
+          echo "violations:"; sudo jq -c '.violations' "${r}"
+          fail=0
+          if sudo jq -e '[.connections[] | select(.daddr == "1.1.1.1")] | length > 0' "${r}" >/dev/null; then
+            echo "::error::the report includes the outside loop's connections to 1.1.1.1 (probes not scoped to the build)"; fail=1
+          fi
+          if ! sudo jq -e '[.connections[] | select(.comm == "curl" and .dport == 443)] | length >= 1' "${r}" >/dev/null; then
+            echo "::error::the build's own curl connection is missing"; fail=1
+          fi
+          if sudo jq -e '[.violations[] | select(.kind == "monitor")] | length > 0' "${r}" >/dev/null; then
+            echo "::error::monitor violation (lost events or empty scope)"; sudo jq -c '.violations' "${r}"; fail=1
+          fi
+          if ! sudo jq -e '[.notes[]? | select(test("container client"))] | length == 1' "${r}" >/dev/null; then
+            echo "::error::the container note is missing"; sudo jq -c '.notes, [.processes[]? | {comm, filename}]' "${r}"; fail=1
+          fi
+          [ "${fail}" -eq 0 ] && echo "Scope confirmed: only the build is recorded, and the container note is present."
+          exit "${fail}"
       - name: Verify module checksums
         run: go mod verify
-      - name: Vulnerability scan (govulncheck)
-        # Per docs/DEPENDENCIES.md: fail CI on known-vulnerable dependencies.
-        run: |
-          go install golang.org/x/vuln/cmd/govulncheck@v1.6.0
-          "$(go env GOPATH)/bin/govulncheck" ./...
+      # govulncheck is NOT run here: it is a dedicated, required job in
+      # security.yml. Running it in both workflows scanned the same commit twice
+      # and rebuilt the tool from source twice per event.
+
+  # DNS correlation and loopback DNS confinement on a real GitHub-hosted runner.
+  # These runners resolve through systemd-resolved (127.0.0.53), which a unit
+  # test cannot reproduce. The script checks that audit and block mode label
+  # connections by domain, that the build cannot query the resolved stub
+  # directly, that other loopback traffic still works, and that two block runs
+  # at the same time do not undo each other's filter.
+  dns-e2e:
+    name: DNS correlation + block mode e2e (hosted runner)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        timeout-minutes: 5
+        with:
+          go-version: "1.26.10"
+      - name: Build (from committed eBPF bindings)
+        run: make build
+      - name: DNS end-to-end checks
+        timeout-minutes: 6
+        run: ./scripts/e2e-dns.sh ./bin/egret

@@ -17,9 +17,9 @@ inputs:
     required: false
     default: ""
   mode:
-    description: "Override policy mode: audit | block."
+    description: "Override the policy's mode: audit | block. Empty (the default) uses the policy's own mode, or audit when there is no policy."
     required: false
-    default: "audit"
+    default: ""
   version:
     description: "Egret release tag to download (e.g. v0.1.0). 'latest' resolves the newest release."
     required: false
@@ -65,7 +65,7 @@ inputs:
     required: false
     default: ""
   github-token:
-    description: "Token for the App-only publish features below (check-run, PR comment, dashboard issue). Pass a GitHub App installation token (via actions/create-github-app-token) for org-wide policy + branded 'egret[bot]' identity, or the built-in GITHUB_TOKEN for the default scope. Sent only as an Authorization header, never on a command line. Empty = no GitHub publishing."
+    description: "Token for the App-only publish features below (check-run, PR comment, dashboard issue), and for authenticating the `version: latest` release lookup (the unauthenticated GitHub API is rate-limited per runner IP). Pass a GitHub App installation token (via actions/create-github-app-token) for org-wide policy + branded 'egret[bot]' identity, or the built-in GITHUB_TOKEN for the default scope. Sent only as an Authorization header, never on a command line, and removed from the wrapped command's environment. NOTE: that is hardening, not isolation - your command runs as root and can read this process's environment via /proc, so pass the least-privileged token that works. Empty = no GitHub publishing."
     required: false
     default: ""
   check-run:
@@ -96,11 +96,18 @@ runs:
   using: "composite"
   steps:
     - name: Install Egret
+      id: install
       shell: bash
       env:
         EGRET_VERSION: ${{ inputs.version }}
         EGRET_ALLOW_BUILD_FROM_SOURCE: ${{ inputs.allow-build-from-source }}
         EGRET_REQUIRE_SIGNATURE: ${{ inputs.require-signature }}
+        # Only used to authenticate the `version: latest` release lookup against
+        # api.github.com (the unauthenticated API is 60 req/hour per runner IP,
+        # shared across every job on it). Sent as an Authorization header via
+        # curl's stdin config - never on a command line - and only to
+        # api.github.com; the asset download itself stays unauthenticated.
+        EGRET_GITHUB_TOKEN: ${{ inputs.github-token }}
       # Use the GITHUB_ACTION_PATH env var rather than interpolating
       # ${{ github.action_path }} into the run: script, matching the "inputs via
       # env, never into run:" discipline used by the run step below.
@@ -127,13 +134,15 @@ runs:
         EGRET_CHECK_RUN: ${{ inputs.check-run }}
         EGRET_PR_COMMENT: ${{ inputs.pr-comment }}
         EGRET_DASHBOARD_ISSUE: ${{ inputs.dashboard-issue }}
+        # The sha256 the install step verified; the run step refuses any other binary.
+        EGRET_EXPECTED_SHA256: ${{ steps.install.outputs.sha256 }}
       run: "$GITHUB_ACTION_PATH/entrypoint.sh run"
 
     # always() so the SARIF still uploads when the wrapped build fails or a
     # block-mode violation trips the run step - exactly when the signal matters.
     - name: Upload SARIF to Code Scanning
       if: ${{ always() && inputs.command != '' && inputs.sarif == 'true' && inputs.upload-sarif == 'true' && steps.run.outputs.sarif-file != '' }}
-      uses: github/codeql-action/upload-sarif@8aad20d150bbac5944a9f9d289da16a4b0d87c1e # v4.36.2
+      uses: github/codeql-action/upload-sarif@2892aa5e19bbd11bc0cff5427e3b750a04d9e3c2 # v4.38.2
       with:
         sarif_file: ${{ steps.run.outputs.sarif-file }}
         category: egret

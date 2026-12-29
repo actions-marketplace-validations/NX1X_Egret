@@ -7,9 +7,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"path/filepath"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/NX1X/Egret/internal/event"
 	"github.com/NX1X/Egret/internal/policy"
@@ -18,43 +18,44 @@ import (
 
 // Write emits the configured report formats for the session.
 func Write(s *event.Session, pol *policy.Policy) error {
-	// Refuse a symlinked report directory. The monitored build can write to the
-	// default (relative) OutputDir, so it could swap it for a symlink to an
-	// attacker-chosen directory right before exiting and redirect Egret's
-	// (root-privileged) report writes there. Reject the symlink rather than
-	// transparently following it.
-	if fi, err := os.Lstat(pol.Report.OutputDir); err == nil && fi.Mode()&os.ModeSymlink != 0 {
-		return fmt.Errorf("report dir %q is a symlink; refusing to write through it", pol.Report.OutputDir)
+	// Open the report directory without following any symlink a non-root user
+	// could have planted, in ANY component of the path (not only the last one),
+	// and write every file relative to that handle. The monitored build may own
+	// part of this path; see safewrite_unix.go.
+	dir, err := openDirNoFollow(pol.Report.OutputDir, true)
+	if err != nil {
+		return fmt.Errorf("opening report dir: %w", err)
 	}
-	if err := os.MkdirAll(pol.Report.OutputDir, 0o755); err != nil {
-		return fmt.Errorf("creating report dir: %w", err)
-	}
+	defer dir.Close()
 
 	formats := map[string]bool{}
 	for _, f := range pol.Report.Format {
 		formats[f] = true
 	}
 
-	if formats["json"] {
-		b, err := json.MarshalIndent(s, "", "  ")
-		if err != nil {
-			return fmt.Errorf("marshalling json report: %w", err)
-		}
-		path := filepath.Join(pol.Report.OutputDir, "report.json")
-		if err := writeFileAtomic(path, append(b, '\n'), 0o644); err != nil {
-			return fmt.Errorf("writing json report: %w", err)
-		}
+	// report.json is ALWAYS written, whatever report.format lists: it is the
+	// machine-readable verdict that the action counts violations from and publishes
+	// from. Without it, a policy with `format: [markdown]` read as zero violations.
+	b, err := json.MarshalIndent(s, "", "  ")
+	if err != nil {
+		return fmt.Errorf("marshalling json report: %w", err)
+	}
+	if err := writeFileAt(dir, "report.json", append(b, '\n'), 0o644); err != nil {
+		return fmt.Errorf("writing json report: %w", err)
 	}
 
 	if formats["markdown"] {
 		md := Markdown(s)
-		path := filepath.Join(pol.Report.OutputDir, "report.md")
-		if err := writeFileAtomic(path, []byte(md), 0o644); err != nil {
+		if err := writeFileAt(dir, "report.md", []byte(md), 0o644); err != nil {
 			return fmt.Errorf("writing markdown report: %w", err)
 		}
+		// The job summary is best effort. It is a convenience view, not the verdict
+		// (report.json is), and it lives in a runner-owned path that legitimate
+		// setups can make unusable (container jobs, symlinked work dirs). A refusal
+		// to write through an unsafe path must not fail an otherwise clean run.
 		if pol.Report.GitHubJobSummary {
-			if err := appendJobSummary(md); err != nil {
-				return fmt.Errorf("writing job summary: %w", err)
+			if err := appendJobSummary(capSummary(md)); err != nil {
+				fmt.Fprintln(os.Stderr, "egret: warning: job summary not written:", err)
 			}
 		}
 	}
@@ -64,62 +65,34 @@ func Write(s *event.Session, pol *policy.Policy) error {
 		if err != nil {
 			return fmt.Errorf("marshalling sarif report: %w", err)
 		}
-		path := filepath.Join(pol.Report.OutputDir, "report.sarif")
-		if err := writeFileAtomic(path, append(b, '\n'), 0o644); err != nil {
+		if err := writeFileAt(dir, "report.sarif", append(b, '\n'), 0o644); err != nil {
 			return fmt.Errorf("writing sarif report: %w", err)
 		}
 	}
 	return nil
 }
 
-// writeFileAtomic writes data to a fresh temp file in the target directory and
-// renames it into place, so a reader (or a racing writer inside the monitored
-// build) can never observe a half-written or externally-overwritten report:
-// the final report.json/sarif is whatever Egret rename()d last, and rename is
-// atomic on POSIX. This closes the report-tampering race where a detached
-// process left running by the build kept overwriting the report file after
-// Egret's own (previously non-atomic) write.
-func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
-	dir := filepath.Dir(path)
-	tmp, err := os.CreateTemp(dir, ".egret-report-*")
-	if err != nil {
-		return err
-	}
-	tmpName := tmp.Name()
-	// Best-effort cleanup if we bail before the rename succeeds.
-	defer func() { _ = os.Remove(tmpName) }()
+// maxSummaryBytes caps what Egret appends to the job summary. GitHub refuses a
+// step summary above 1024 KiB in total and then shows none of it, so a busy
+// build (thousands of connections) lost its whole summary. Half the limit
+// leaves room for anything else the same step writes.
+const maxSummaryBytes = 512 << 10
 
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return err
+// capSummary returns md unchanged when it fits in maxSummaryBytes. Otherwise it
+// cuts md at the last line break that fits and appends a note that points to
+// the full report. report.md and report.json are always written in full.
+func capSummary(md string) string {
+	if len(md) <= maxSummaryBytes {
+		return md
 	}
-	if err := tmp.Chmod(perm); err != nil {
-		_ = tmp.Close()
-		return err
+	note := fmt.Sprintf("\n\n> **Summary truncated.** The full report is %d KiB, above what a GitHub job summary can show. "+
+		"Read `report.md` or `report.json` in the report directory for every entry.\n", len(md)>>10)
+	cut := maxSummaryBytes - len(note)
+	// Cut at a line break, so no Markdown row or multi-byte character is split.
+	if i := strings.LastIndexByte(md[:cut], '\n'); i > 0 {
+		cut = i
 	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	return os.Rename(tmpName, path)
-}
-
-// appendJobSummary appends md to $GITHUB_STEP_SUMMARY when present (no-op off CI).
-func appendJobSummary(md string) error {
-	path := os.Getenv("GITHUB_STEP_SUMMARY")
-	if path == "" {
-		return nil
-	}
-	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	_, err = f.WriteString(md + "\n")
-	return err
+	return md[:cut] + note
 }
 
 // Markdown renders the session as a GitHub-flavoured Markdown report.
@@ -154,6 +127,15 @@ func Markdown(s *event.Session) string {
 		b.WriteString("\n")
 	} else {
 		fmt.Fprintf(&b, "## ✅ No violations\n\n")
+	}
+
+	// Coverage notes: facts about what this report can and cannot show.
+	if len(s.Notes) > 0 {
+		fmt.Fprintf(&b, "## ℹ️ Notes\n\n")
+		for _, n := range s.Notes {
+			fmt.Fprintf(&b, "- %s\n", mdEscape(n))
+		}
+		b.WriteString("\n")
 	}
 
 	if len(s.Connections) > 0 {
@@ -199,7 +181,7 @@ func redactCommand(argv []string) string {
 	if len(argv) == 0 {
 		return "_(none)_"
 	}
-	prog := "`" + mdEscape(argv[0]) + "`"
+	prog := "`" + mdEscapeCode(argv[0]) + "`"
 	if len(argv) == 1 {
 		return prog
 	}
@@ -218,23 +200,72 @@ func checkbox(b bool) string {
 // report or the job summary.
 const mdEscapeMaxLen = 512
 
-// mdEscape neutralises characters that would let an attacker-controlled string
-// (a filename, comm, or destination captured from the untrusted build) break
-// out of a Markdown table cell. Beyond pipe and backtick it must also strip
-// CR/LF: Linux filenames may contain any byte except NUL and '/', so a value
-// like "evil\n\n## ✅ No violations\n| ... |" would otherwise inject new
-// rows/headers into the very report reviewers trust. Newlines and tabs collapse
-// to a visible marker instead of a real line break.
+// mdEscape neutralises an attacker-controlled string (a filename, comm, or
+// destination captured from the untrusted build) before it goes into the
+// report. The same Markdown is posted as the job summary, the PR comment and
+// the dashboard issue, so it must not:
+//   - break out of a table cell: pipe, backtick, CR/LF and tab. Linux
+//     filenames may contain any byte except NUL and '/', so a value like
+//     "evil\n\n## ✅ No violations\n| ... |" would otherwise inject rows or
+//     headers into the report reviewers trust;
+//   - render as HTML, a link or an image: < > & and [ ];
+//   - change formatting: backslash, * _ ~;
+//   - notify people or link issues: an @mention or a #123 reference gets a
+//     zero-width space after the @ or #;
+//   - become a clickable link: "://" and "www." get a zero-width space too.
+//
+// The zero-width spaces are invisible but are copied with the text.
 func mdEscape(s string) string {
-	if len(s) > mdEscapeMaxLen {
-		s = s[:mdEscapeMaxLen] + "…"
-	}
-	replacer := strings.NewReplacer(
-		"|", "\\|",
-		"`", "'",
-		"\r", "␍", // ␍
-		"\n", "␊", // ␊
-		"\t", " ",
-	)
-	return replacer.Replace(s)
+	return mdEscaper.Replace(capCell(s))
 }
+
+// mdEscapeCode escapes a string shown inside a code span. Mentions, links and
+// HTML are inert there, and backslash escapes would show literally, so only
+// what can end the span or the table cell is handled.
+func mdEscapeCode(s string) string {
+	return codeEscaper.Replace(capCell(s))
+}
+
+// capCell cuts s to mdEscapeMaxLen bytes at a character boundary, so a cut
+// never leaves half of a multi-byte character.
+func capCell(s string) string {
+	if len(s) <= mdEscapeMaxLen {
+		return s
+	}
+	cut := mdEscapeMaxLen
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut] + "…"
+}
+
+const zwsp = "\u200b"
+
+var mdEscaper = strings.NewReplacer(
+	"\\", "\\\\",
+	"|", "\\|",
+	"`", "'",
+	"\r", "␍",
+	"\n", "␊",
+	"\t", " ",
+	"<", "&lt;",
+	">", "&gt;",
+	"&", "&amp;",
+	"[", "\\[",
+	"]", "\\]",
+	"*", "\\*",
+	"_", "\\_",
+	"~", "\\~",
+	"@", "@"+zwsp,
+	"#", "#"+zwsp,
+	"://", ":"+zwsp+"//",
+	"www.", "www"+zwsp+".",
+)
+
+var codeEscaper = strings.NewReplacer(
+	"|", "\\|",
+	"`", "'",
+	"\r", "␍",
+	"\n", "␊",
+	"\t", " ",
+)

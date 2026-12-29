@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/NX1X/Egret/internal/event"
 	"github.com/NX1X/Egret/internal/policy"
@@ -151,5 +152,82 @@ func TestMdEscapeCapsLength(t *testing.T) {
 	got := mdEscape(strings.Repeat("x", mdEscapeMaxLen+100))
 	if len([]rune(got)) > mdEscapeMaxLen+1 { // +1 for the ellipsis
 		t.Errorf("mdEscape did not cap length: got %d runes", len([]rune(got)))
+	}
+}
+
+func TestCapSummary(t *testing.T) {
+	small := "# Egret\n\nshort\n"
+	if got := capSummary(small); got != small {
+		t.Errorf("a small summary must pass unchanged, got %q", got)
+	}
+
+	// About 1.5 MiB of table rows, like the website job that GitHub refused.
+	var b strings.Builder
+	b.WriteString("# Egret report\n\n| proc | dst |\n|---|---|\n")
+	for b.Len() < 1536<<10 {
+		b.WriteString("| curl | 104.20.23.154:443 é |\n")
+	}
+	big := b.String()
+	got := capSummary(big)
+	if len(got) > maxSummaryBytes {
+		t.Fatalf("capped summary is %d bytes, want at most %d", len(got), maxSummaryBytes)
+	}
+	if !strings.Contains(got, "Summary truncated") || !strings.Contains(got, "report.json") {
+		t.Errorf("capped summary must say it was truncated and point to the full report")
+	}
+	if !utf8.ValidString(got) {
+		t.Error("capped summary is not valid UTF-8 (a multi-byte character was split)")
+	}
+	body := strings.SplitN(got, "\n\n> **Summary truncated.**", 2)[0]
+	if !strings.HasPrefix(big, body) || !strings.HasSuffix(body, "|") {
+		t.Errorf("the summary must be cut after a whole row, got tail %q", body[len(body)-30:])
+	}
+}
+
+func TestMarkdownRendersNotes(t *testing.T) {
+	s := &event.Session{Mode: "audit", Notes: []string{"The build used a container client."}}
+	md := Markdown(s)
+	if !strings.Contains(md, "## ℹ️ Notes") || !strings.Contains(md, "- The build used a container client.") {
+		t.Fatalf("notes section missing:\n%s", md)
+	}
+	if strings.Contains(Markdown(&event.Session{Mode: "audit"}), "Notes") {
+		t.Error("a session without notes must not render a Notes section")
+	}
+}
+
+func TestMdEscapeNeutralisesMarkdown(t *testing.T) {
+	cases := map[string]string{
+		"a|b":                    `a\|b`,
+		"x\n## ✅ No violations":  "x␊#\u200b#\u200b ✅ No violations",
+		"<img src=x onerror=1>":  "&lt;img src=x onerror=1&gt;",
+		"[click](https://evil)":  `\[click\](https:` + "\u200b" + `//evil)`,
+		"ping @NX1X":             "ping @\u200bNX1X",
+		"fixes #1":               "fixes #\u200b1",
+		"www.evil.example":       "www\u200b.evil.example",
+		`back\slash *b* _i_ ~s~`: `back\\slash \*b\* \_i\_ \~s\~`,
+		"a&b":                    "a&amp;b",
+		"`code`":                 "'code'",
+	}
+	for in, want := range cases {
+		if got := mdEscape(in); got != want {
+			t.Errorf("mdEscape(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestMdEscapeCutsAtCharacterBoundary(t *testing.T) {
+	s := strings.Repeat("a", mdEscapeMaxLen-1) + "é" // é is 2 bytes and straddles the cap
+	got := mdEscape(s)
+	if !utf8.ValidString(got) {
+		t.Fatalf("cut produced invalid UTF-8: %q", got[len(got)-8:])
+	}
+	if !strings.HasSuffix(got, "…") {
+		t.Error("a cut value must end with …")
+	}
+}
+
+func TestRedactCommandKeepsCodeSpanReadable(t *testing.T) {
+	if got := redactCommand([]string{"my_tool[1]"}); got != "`my_tool[1]`" {
+		t.Errorf("code span got backslash escapes: %q", got)
 	}
 }

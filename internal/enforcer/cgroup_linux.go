@@ -10,6 +10,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 // cgroupRoot is the cgroup-v2 unified mount.
@@ -37,11 +39,14 @@ type buildCgroup struct {
 // v2-root-level cgroup (simple, level 1); falls back to a child of Egret's own
 // cgroup when the root is not writable (delegated/containerized). Requires cgroup
 // v2 and root - both hold when block mode is active.
-func newBuildCgroup() (*buildCgroup, error) {
+//
+// runID makes the name unique per run. A pid is not enough: two Egret runs in
+// different pid namespaces (privileged containers) can share one cgroup tree.
+func newBuildCgroup(runID string) (*buildCgroup, error) {
 	if _, err := os.Stat(filepath.Join(cgroupRoot, "cgroup.controllers")); err != nil {
 		return nil, fmt.Errorf("cgroup v2 unified hierarchy not found at %s (block mode needs it): %w", cgroupRoot, err)
 	}
-	name := fmt.Sprintf("egret-run-%d", os.Getpid())
+	name := "egret-run-" + runID
 
 	candidates := []string{name} // v2-root level 1
 	if own := ownCgroupRelPath(); own != "" {
@@ -51,7 +56,9 @@ func newBuildCgroup() (*buildCgroup, error) {
 	var lastErr error
 	for _, rel := range candidates {
 		abs := filepath.Join(cgroupRoot, rel)
-		if err := os.MkdirAll(abs, 0o755); err != nil {
+		// Mkdir, not MkdirAll: the parent exists, and an existing directory must
+		// be an error, never a cgroup shared with another run.
+		if err := os.Mkdir(abs, 0o755); err != nil {
 			lastErr = err
 			continue
 		}
@@ -92,8 +99,28 @@ func (c *buildCgroup) nftMatch() string {
 	return fmt.Sprintf(`socket cgroupv2 level %d "%s"`, c.level, c.relPath)
 }
 
-// fd is the directory fd for SysProcAttr.UseCgroupFD.
-func (c *buildCgroup) fd() int { return int(c.dir.Fd()) }
+// fd is the directory fd for SysProcAttr.UseCgroupFD, or -1 for no cgroup.
+func (c *buildCgroup) fd() int {
+	if c == nil {
+		return -1
+	}
+	return int(c.dir.Fd())
+}
+
+// id is the cgroup's id as the eBPF helper bpf_get_current_cgroup_id reports
+// it: the kernfs node id, which is the directory's inode number on 64-bit
+// kernels. 0 for no cgroup, or if it cannot be read (the probes then record
+// every task, and run_linux.go notes that in the report).
+func (c *buildCgroup) id() uint64 {
+	if c == nil {
+		return 0
+	}
+	var st unix.Stat_t
+	if err := unix.Fstat(int(c.dir.Fd()), &st); err != nil {
+		return 0
+	}
+	return st.Ino
+}
 
 // Kill SIGKILLs every process still in the cgroup, so anything the build forked
 // or daemonized that outlived the monitored command can't linger with a live
